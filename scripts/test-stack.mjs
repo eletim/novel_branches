@@ -53,6 +53,11 @@ assert.equal((await alice.login('test-member',process.env.TEST_MEMBER_PASSWORD))
 assert.equal((await bob.login('test-other',process.env.TEST_OTHER_PASSWORD)).status,200);
 const me=await (await alice.api('/me')).json();assert.ok(me.user);assert.equal(me.auth.mode,'oidc');
 assert.ok(alice.cookies.has('__Host-session'));
+const notificationSettings=await(await alice.api('/me/notifications')).json();
+assert.deepEqual(notificationSettings,{enabled:false,email:'member@example.test',emailVerified:true});
+assert.equal((await alice.api('/me/notifications','PATCH',{enabled:true})).status,200);
+assert.equal((await alice.api('/me/notifications','PATCH',{enabled:false})).status,200);
+console.log('PASS: real Keycloak signed verified email and notification settings');
 const post=await alice.api('/stories','POST',{title:'実スタックの物語',summary:'NginxとKeycloakの接続テスト',chapterTitle:'共通の第1話',body:'共通の本文'});assert.equal(post.status,201);const root=await post.json();
 const fork=await bob.api(`/chapters/${root.chapterId}/fork`,'POST',{branchTitle:'別世界',title:'別の続き',body:'Bobの本文'});assert.equal(fork.status,201);const branch=await fork.json();
 assert.equal((await alice.api(`/chapters/${branch.chapterId}/like`,'PUT',{liked:true})).status,200);

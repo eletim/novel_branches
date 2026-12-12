@@ -217,3 +217,27 @@ test('表示名は名→ユーザー名→参加者としフルネームや姓�
   }
  }finally{await f.close();}
 });
+
+test('signed OIDC email claims populate private settings; verification removal and address changes disable delivery',async()=>{
+ const f=await fixture();try {
+  let login=await f.start({claims:{email:'member@example.test',email_verified:true}});
+  assert.ok(login.redirect.searchParams.get('scope').split(' ').includes('email'));
+  let cookie=session(await f.finish(login));
+  let response=await f.request('/api/me/notifications',{cookie});assert.equal(response.status,200);assert.deepEqual(await response.json(),{enabled:false,email:'member@example.test',emailVerified:true});
+  const me=await(await f.request('/api/me',{cookie})).json();assert.equal(me.user.email,undefined);
+  assert.equal((await f.request('/api/me/notifications',{method:'PATCH',cookie,data:{enabled:true}})).status,200);
+  login=await f.start({claims:{email:'member@example.test',email_verified:true}});cookie=session(await f.finish(login));assert.equal((await(await f.request('/api/me/notifications',{cookie})).json()).enabled,true);
+  login=await f.start({claims:{email:'changed@example.test',email_verified:true}});cookie=session(await f.finish(login));assert.equal((await(await f.request('/api/me/notifications',{cookie})).json()).enabled,false);
+  assert.equal((await f.request('/api/me/notifications',{method:'PATCH',cookie,data:{enabled:true}})).status,200);
+  login=await f.start({claims:{email:'changed@example.test',email_verified:'true'}});cookie=session(await f.finish(login));assert.deepEqual(await(await f.request('/api/me/notifications',{cookie})).json(),{enabled:false,email:'changed@example.test',emailVerified:false});
+  assert.equal((await f.request('/api/me/notifications',{method:'PATCH',cookie,data:{enabled:true}})).status,400);
+  login=await f.start();cookie=session(await f.finish(login));assert.equal((await(await f.request('/api/me/notifications',{cookie})).json()).email,null);
+  assert.equal((await f.request('/api/me/notifications')).status,401);
+  assert.equal((await f.request('/api/me/notifications',{method:'PATCH',cookie,data:{enabled:false},headers:{Origin:'https://attacker.example'}})).status,403);
+  assert.equal((await f.request('/api/me/notifications',{method:'PATCH',cookie,data:{enabled:false,userId:999}})).status,400);
+  assert.equal((await f.request('/api/me/notifications',{method:'PATCH',cookie,data:{enabled:false,email:'attacker@example.test'}})).status,400);
+  const otherCookie=session(await f.finish(await f.start({subject:'another',claims:{email:'another@example.test',email_verified:true}})));
+  assert.equal((await(await f.request('/api/me/notifications',{cookie:otherCookie})).json()).email,'another@example.test');
+  assert.equal((await(await f.request('/api/me/notifications',{cookie})).json()).email,null);
+ }finally{await f.close();}
+});

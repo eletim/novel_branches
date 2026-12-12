@@ -48,7 +48,7 @@ async function api(path,method='GET',data,expectedUserId=user?.id) {
 }
 function toast(message) {clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').style.display='block';toastTimer=setTimeout(()=>$('#toast').style.display='none',3500);}
 function nav() {
-  $('#nav').innerHTML = user ? `<span class="username">${esc(user.display_name)}</span>${editIcon('write','新しい作品を書く')}<button class="quiet small" id="logout">ログアウト</button>` : '<span class="meta">小さな創作の部屋</span>';
+  $('#nav').innerHTML = user ? `<span class="username">${esc(user.display_name)}</span><a class="quiet small" href="#notifications">通知設定</a>${editIcon('write','新しい作品を書く')}<button class="quiet small" id="logout">ログアウト</button>` : '<span class="meta">小さな創作の部屋</span>';
   if(user) {$('#write').onclick=()=>editor('new');$('#logout').onclick=async()=>{try{const result=await api('/logout','POST',{});if(result.logoutUrl){location.assign(result.logoutUrl);return;}user=null;nav();await render();}catch(e){toast(e.message);}};}
 }
 function login() {
@@ -59,9 +59,9 @@ function login() {
 function art(){return '<div class="hero-art" aria-label="共通の話から、2つの世界へ分岐"><div class="worlds"><span class="origin"><small>THE BEGINNING</small>ひとつの物語</span><span class="connector">⑂</span><span><small>WORLD A</small>あなたの続き</span><span><small>WORLD B</small>誰かの続き</span></div></div>';}
 async function library(params,generation) {
   const view=params.get('view')==='all'?'all':'normal',q=params.get('q')||'', sort=params.get('sort')||'new', offset=Math.max(0,Number(params.get('offset'))||0);
-  const {stories}=await api(`/stories?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&offset=${offset}&limit=12&view=${view}`);
+  const [{stories},{updates}]=await Promise.all([api(`/stories?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&offset=${offset}&limit=12&view=${view}`),api(`/activity?view=${view}&limit=10`)]);
   if(generation!==viewGeneration)return;
-  app.innerHTML=`<section><div class="toolbar"><h2>作品一覧</h2><form class="search" id="search"><input name="q" aria-label="作品を検索" placeholder="作品名・あらすじで探す" value="${esc(q)}" maxlength="200"><select name="view" aria-label="作品の表示"><option value="normal" ${view==='normal'?'selected':''}>通常</option><option value="all" ${view==='all'?'selected':''}>すべて</option></select><select name="sort" aria-label="並び順"><option value="new" ${sort==='new'?'selected':''}>新着順</option><option value="popular" ${sort==='popular'?'selected':''}>グッド順</option></select><button class="secondary small">検索</button></form></div><div class="cards">${stories.map(s=>`<a class="card" href="#story/${s.id}"><div class="card-content"><h3>${esc(s.title)}</h3><div class="meta">${esc(s.author)}</div><p class="summary">${esc(s.summary||'ここから、物語がはじまります。')}</p><div class="stats"><span>${s.branch_count}経路</span><span>全${s.chapter_count}話</span><span title="全経路の本文・共通の話は1回だけ集計・改行を除く">${characterLabel(s.character_count)}</span><span>♡ ${s.likes}</span></div></div></a>`).join('') || `<div class="empty"><h3>${q?'作品が見つかりませんでした':'最初の物語を、ここから。'}</h3><p>${q?'検索する言葉を変えてみてください。':'鉛筆アイコンから、第一話を投稿できます。'}</p></div>`}</div><div class="pagination">${offset?'<button class="secondary" id="prev">← 前のページ</button>':''}${stories.length===12?'<button class="secondary" id="next">次のページ →</button>':''}</div></section>`;
+  app.innerHTML=`<section class="recent-updates" aria-labelledby="updates-heading"><h2 id="updates-heading">最近の更新</h2><p class="hint">${view==='all'?'すべての作品':'通常表示の作品'}の最新10話（投稿・編集）</p><ul class="activity-list">${updates.map(c=>`<li><span>${updatedTime(c)}</span><a href="#chapter/${c.id}"><span class="meta">${esc(c.story_title)}</span><br>${esc(c.title)}</a><span class="activity-author">${esc(c.author)}</span></li>`).join('')||'<li>まだ更新はありません。</li>'}</ul></section><section><div class="toolbar"><h2>作品一覧</h2><form class="search" id="search"><input name="q" aria-label="作品を検索" placeholder="作品名・あらすじで探す" value="${esc(q)}" maxlength="200"><select name="view" aria-label="作品の表示"><option value="normal" ${view==='normal'?'selected':''}>通常</option><option value="all" ${view==='all'?'selected':''}>すべて</option></select><select name="sort" aria-label="並び順"><option value="new" ${sort==='new'?'selected':''}>新着順</option><option value="popular" ${sort==='popular'?'selected':''}>グッド順</option></select><button class="secondary small">検索</button></form></div><div class="cards">${stories.map(s=>`<a class="card" href="#story/${s.id}"><div class="card-content"><h3>${esc(s.title)}</h3><div class="meta">${esc(s.author)}</div><p class="summary">${esc(s.summary||'ここから、物語がはじまります。')}</p><div class="stats"><span>${s.branch_count}経路</span><span>全${s.chapter_count}話</span><span title="全経路の本文・共通の話は1回だけ集計・改行を除く">${characterLabel(s.character_count)}</span><span>♡ ${s.likes}</span></div></div></a>`).join('') || `<div class="empty"><h3>${q?'作品が見つかりませんでした':'最初の物語を、ここから。'}</h3><p>${q?'検索する言葉を変えてみてください。':'鉛筆アイコンから、第一話を投稿できます。'}</p></div>`}</div><div class="pagination">${offset?'<button class="secondary" id="prev">← 前のページ</button>':''}${stories.length===12?'<button class="secondary" id="next">次のページ →</button>':''}</div></section>`;
   $('#search [name=view]').onchange=()=>$('#search').requestSubmit();
   $('#search').onsubmit=e=>{e.preventDefault();location.hash='?'+new URLSearchParams(new FormData(e.currentTarget));};
   const page = n=>{params.set('offset',n);location.hash='?'+params;};
@@ -85,7 +85,7 @@ function candidateRows(story,c,index,branch) {
   return candidatesFor(story,c).filter(candidate=>candidate.id!==c.id).map(candidate=>`<div class="toc-candidate" data-candidate="${candidate.id}">${episodeRow(candidate,index,`#chapter/${candidate.id}?branch=${branchForCandidate(story,candidate,branch.id)}`)}</div>`).join('');
 }
 function branchSelect(story,branch) {
-  return `<select class="reading-branch" aria-label="読書経路">${story.branches.map(b=>`<option value="${b.id}" ${b.id===branch.id?'selected':''}>${esc(b.id===story.main_branch_id?'Main':b.title)}</option>`).join('')}</select>`;
+  return `<select class="reading-branch" aria-label="読書経路">${story.branches.map(b=>`<option value="${b.id}" ${b.id===branch.id?'selected':''}>${esc(b.title)}${b.id===story.main_branch_id&&b.title!=='本編'?'（本編）':''}</option>`).join('')}</select>`;
 }
 function bindBranchSelect(story,chapterIndex=null) {
   $('.reading-branch').onchange=e=>{
@@ -114,7 +114,7 @@ function storyInfoEditor(story,branchId) {
 async function storyView(id,generation,params) {
   const story=await api('/stories/'+id),{branch,path}=selectReading(story,params.get('branch'));
   if(generation!==viewGeneration)return;
-  app.innerHTML=`<section class="story-toc"><div class="info-top"><a class="back" href="#">← 作品一覧</a><a class="quiet small" id="story-info-link" href="#info/${id}?branch=${branch.id}">作品情報</a></div><h1>${esc(story.title)}</h1><p class="meta story-creator">最初の制作者：${esc(story.author)}</p><p class="summary story-summary">${esc(story.summary)}</p><div class="toc-tools"><span class="meta" title="選択中の経路の本文・改行を除く">${characterLabel(path.reduce((sum,c)=>sum+c.character_count,0))}</span><button class="quiet small" id="copy-path">全文コピー</button>${story.can_manage?editIcon("reorder-chapters","話数の入れ替え"):""}<div class="reading-controls">${branchSelect(story,branch)}</div></div><h2 class="sr-only">目次</h2><ol class="toc-list">${path.map((c,i)=>`<li class="toc-item" data-chapter="${c.id}"><div class="toc-row">${episodeRow(c,i,`#chapter/${c.id}?branch=${branch.id}`)}${branchButton('candidates-'+c.id,i+1,candidatesFor(story,c).length-1)}</div><div class="toc-candidates" id="candidates-${c.id}" hidden>${candidateRows(story,c,i,branch)}</div></li>`).join('')}</ol></section>`;
+  app.innerHTML=`<section class="story-toc"><div class="info-top"><a class="back" href="#">← 作品一覧</a><a class="quiet small" href="#branches/${id}">ブランチ一覧</a><a class="quiet small" id="story-info-link" href="#info/${id}?branch=${branch.id}">作品情報</a></div><h1>${esc(story.title)}</h1><p class="meta story-creator">最初の制作者：${esc(story.author)}</p><p class="summary story-summary">${esc(story.summary)}</p><div class="toc-tools"><span class="meta" title="選択中の経路の本文・改行を除く">${characterLabel(path.reduce((sum,c)=>sum+c.character_count,0))}</span><button class="quiet small" id="copy-path">全文コピー</button>${story.can_manage?editIcon("reorder-chapters","話数の入れ替え"):""}<div class="reading-controls">${branchSelect(story,branch)}</div></div><h2 class="sr-only">目次</h2><ol class="toc-list">${path.map((c,i)=>`<li class="toc-item" data-chapter="${c.id}"><div class="toc-row">${episodeRow(c,i,`#chapter/${c.id}?branch=${branch.id}`)}${branchButton('candidates-'+c.id,i+1,candidatesFor(story,c).length-1)}</div><div class="toc-candidates" id="candidates-${c.id}" hidden>${candidateRows(story,c,i,branch)}</div></li>`).join('')}</ol></section>`;
   bindBranches();bindBranchSelect(story);
   $('#copy-path').onclick=()=>copyText(()=>api('/branches/'+branch.id+'/export').then(r=>r.text));
   if($('#reorder-chapters'))$('#reorder-chapters').onclick=()=>reorderEditor(story,branch);
@@ -237,13 +237,38 @@ function editor(mode,context={},readingBranch=0) {
   }finally{button.disabled=false;}};
   dialog.showModal();
 }
+async function notificationSettings(generation) {
+  const settings=await api('/me/notifications'),editingUserId=user.id;
+  if(generation!==viewGeneration)return;
+  app.innerHTML=`<section class="account-settings"><a class="back" href="#">← 作品一覧</a><h1>続話のメール通知</h1><p>自分の話の直後に、ほかの人が続話を投稿したときにお知らせします。通常の続話と分岐が対象です。自分の投稿や編集では通知しません。</p><p>登録メール：<strong>${esc(settings.email||'未登録')}</strong> ${settings.emailVerified?'（確認済み）':'（未確認）'}</p><p class="hint">メールアドレスの登録・変更はアカウント管理者へお問い合わせください。</p><form id="notification-form"><label class="notification-choice"><input type="checkbox" name="enabled" ${settings.enabled?'checked':''} ${!settings.emailVerified?'disabled':''}> 続話をメールで知らせる</label>${!settings.emailVerified?'<p class="hint">確認済みメールアドレスの登録後に有効にできます。</p>':''}<button type="submit">設定を保存</button><p class="error" role="alert"></p><p class="hint" role="status" id="notification-status"></p></form></section>`;
+  const form=$('#notification-form');form.onsubmit=async e=>{e.preventDefault();const button=form.querySelector('button');button.disabled=true;form.querySelector('.error').textContent='';try{await api('/me/notifications','PATCH',{enabled:form.elements.enabled.checked},editingUserId);$('#notification-status').textContent='通知設定を保存しました。';}catch(err){form.querySelector('.error').textContent=err.message;}finally{button.disabled=false;}};
+}
+async function branchList(id,generation) {
+  const story=await api('/stories/'+id),editingUserId=user.id;
+  if(generation!==viewGeneration)return;
+  app.innerHTML=`<section class="branch-list"><a class="back" href="#story/${id}">← 目次</a><h1>${esc(story.title)}のブランチ</h1><p class="hint">本編は、作品を開いたときに最初に表示する経路です。名称や本編を変えても、本文・作者・各話のリンクは保たれます。</p><ul class="branch-cards">${story.branches.map(b=>`<li><div><h2><a href="#story/${id}?branch=${b.id}">${esc(b.title)}</a> ${b.id===story.main_branch_id?'<span class="main-badge">本編</span>':''}</h2><p class="meta">${esc(b.author||'')} · ${branchPath(story,b.id).length}話</p></div><div class="branch-actions">${b.can_rename?`<button class="secondary small" data-rename="${b.id}">名称変更</button>`:''}${story.can_select_main&&b.id!==story.main_branch_id?`<button class="secondary small" data-main="${b.id}">本編にする</button>`:''}</div></li>`).join('')}</ul><p class="error" role="alert" id="branch-error"></p></section>`;
+  for(const button of document.querySelectorAll('[data-rename]'))button.onclick=()=>branchNameEditor(story,story.branches.find(b=>b.id===Number(button.dataset.rename)));
+  for(const button of document.querySelectorAll('[data-main]'))button.onclick=async()=>{
+    const branch=story.branches.find(b=>b.id===Number(button.dataset.main));
+    if(!confirm(`「${branch.title}」を本編にしますか？作品を開いたときの経路が変わります。`))return;
+    button.disabled=true;$('#branch-error').textContent='';try{await api('/stories/'+id+'/main-branch','PATCH',{branchId:branch.id,expectedRevision:story.revision},editingUserId);toast('本編を変更しました。');await render();}catch(e){$('#branch-error').textContent=e.message;}finally{button.disabled=false;}
+  };
+}
+function branchNameEditor(story,branch) {
+  const editingUserId=user.id;
+  if(dialog.open)dialog.close();
+  dialog.innerHTML=`<div class="dialog-head"><h2>ブランチの名称変更</h2><button class="quiet icon-button" id="close-branch-editor" aria-label="閉じる">×</button></div><form id="branch-name-form"><label for="branch-title">ブランチ名</label><input id="branch-title" name="title" required maxlength="120" value="${esc(branch.title)}"><p class="hint">本文・作者・各話のリンクは変更されません。</p><button type="submit">名称を保存</button><p class="error" role="alert"></p></form>`;
+  $('#close-branch-editor').onclick=()=>dialog.close();const form=$('#branch-name-form');
+  form.onsubmit=async e=>{e.preventDefault();const button=form.querySelector('[type=submit]');button.disabled=true;form.querySelector('.error').textContent='';try{await api('/branches/'+branch.id,'PATCH',{title:form.elements.title.value,expectedRevision:branch.revision},editingUserId);dialog.close();toast('ブランチ名を保存しました。');await render();}catch(err){form.querySelector('.error').textContent=err.message;}finally{button.disabled=false;}};
+  dialog.showModal();$('#branch-title').focus();
+}
 async function render() {
   const generation=++viewGeneration;
   if(!user){login();return;}
   app.innerHTML='<p class="hint">物語を読み込み中…</p>';
   const hash=location.hash.slice(1), [route,query]=hash.split('?'), params=new URLSearchParams(query||'');
   if(route.startsWith('chapter/'))applyReaderSettings();else clearReaderSettings();
-  try{if(route.startsWith('info/'))await storyInfo(Number(route.split('/')[1]),generation,params);else if(route.startsWith('story/'))await storyView(Number(route.split('/')[1]),generation,params);else if(route.startsWith('chapter/'))await chapterView(Number(route.split('/')[1]),generation,params);else await library(params,generation);}catch(e){if(generation===viewGeneration){if(!user)login();else app.innerHTML=`<div class="empty"><h3>読み込めませんでした</h3><p>${esc(e.message)}</p><a class="button secondary" href="#">一覧へ戻る</a></div>`;}}window.scrollTo(0,0);
+  try{if(route==='notifications')await notificationSettings(generation);else if(route.startsWith('branches/'))await branchList(Number(route.split('/')[1]),generation);else if(route.startsWith('info/'))await storyInfo(Number(route.split('/')[1]),generation,params);else if(route.startsWith('story/'))await storyView(Number(route.split('/')[1]),generation,params);else if(route.startsWith('chapter/'))await chapterView(Number(route.split('/')[1]),generation,params);else await library(params,generation);}catch(e){if(generation===viewGeneration){if(!user)login();else app.innerHTML=`<div class="empty"><h3>読み込めませんでした</h3><p>${esc(e.message)}</p><a class="button secondary" href="#">一覧へ戻る</a></div>`;}}window.scrollTo(0,0);
 }
 window.addEventListener('hashchange',render);
 try{const me=await api('/me');user=me.user;auth=me.auth||auth;nav();await render();}catch(e){app.innerHTML=`<p role="alert">${esc(e.message)} 再読み込みしてください。</p>`;}

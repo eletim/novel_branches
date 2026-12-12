@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { timingSafeEqual } from 'node:crypto';
 import { Store, AppError } from './store.mjs';
+import { notificationSettings, setNotificationSettings, startNotifications } from './notifications.mjs';
+import { recentActivity } from './activity.mjs';
 import { rpc } from './mcp.mjs';
 import { authSettings, OidcAuth, cookie, sessionCookie, appBasePath } from './auth.mjs';
 
@@ -123,12 +125,17 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
           res.setHeader('Set-Cookie',sessionCookie('',{secure:secureCookies}));
           return send(200,{ok:true,...(logoutUrl ? {logoutUrl} : {})});
         }
+        if (url.pathname === '/api/me/notifications' && req.method === 'GET') return send(200,notificationSettings(store,user.id));
+        if (url.pathname === '/api/me/notifications' && req.method === 'PATCH') return send(200,setNotificationSettings(store,user.id,await body(req)));
+        if (url.pathname === '/api/activity' && req.method === 'GET') return send(200,{updates:recentActivity(store,{includeHidden:url.searchParams.get('view')==='all',limit:Number(url.searchParams.get('limit')||10)})});
         if (url.pathname === '/api/stories' && req.method === 'GET') return send(200,{stories:store.listStories({query:url.searchParams.get('q') || '',sort:url.searchParams.get('sort') || 'new',limit:Number(url.searchParams.get('limit') || 50),offset:Number(url.searchParams.get('offset') || 0),includeHidden:url.searchParams.get('view')==='all'})});
         if (url.pathname === '/api/stories' && req.method === 'POST') return send(201,store.createStory(user.id,await body(req)));
-        const match = url.pathname.match(/^\/api\/(stories|chapters|branches|comments)\/([1-9]\d*)(?:\/(fork|alternate|like|chapters|path|reorder|export|comments))?$/);
+        const match = url.pathname.match(/^\/api\/(stories|chapters|branches|comments)\/([1-9]\d*)(?:\/(fork|alternate|like|chapters|path|reorder|export|comments|main-branch))?$/);
         if (match) {
           const [,kind,rawId,action] = match, id = Number(rawId);
           if (!Number.isSafeInteger(id)) throw new AppError('IDが不正です。');
+          if (kind==='branches'&&!action&&req.method==='PATCH')return send(200,store.renameBranch(user.id,id,await body(req)));
+          if (kind==='stories'&&action==='main-branch'&&req.method==='PATCH')return send(200,store.selectMainBranch(user.id,id,await body(req)));
           if (kind==='comments'&&!action&&req.method==='DELETE')return send(200,store.deleteComment(user.id,id));
           if (kind==='chapters'&&action==='comments'&&req.method==='GET')return send(200,store.comments(id,{before:Number(url.searchParams.get('before')||0)}));
           if (kind==='chapters'&&action==='comments'&&req.method==='POST')return send(201,store.addComment(user.id,id,await body(req)));
@@ -165,8 +172,9 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const store = new Store();
   const server = createApp({store});
+  const stopNotifications = startNotifications(store);
   const {values} = parseArgs({options:{host:{type:'string'},port:{type:'string'},strictPort:{type:'boolean'}}});
   const port = Number(values.port || process.env.PORT || 3000), host = values.host || process.env.HOST || '127.0.0.1';
   server.listen(port,host,()=>console.log(`Novel Branches: http://${host}:${port}`));
-  for (const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>{server.close(()=>{store.close();process.exit(0);});server.closeIdleConnections();});
+  for (const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>{server.close(async()=>{await stopNotifications();store.close();process.exit(0);});server.closeIdleConnections();});
 }
