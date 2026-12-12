@@ -52,7 +52,11 @@ try {
  assert.equal(await page.locator('.toc-list li').count(),1);
  await page.locator('#logout').click();await page.locator('#login').waitFor();await login('bob');
  await go('#notifications','#notification-form');assert.equal(await page.locator('[name=enabled]').isDisabled(),true);
- await go('#branches/'+story.storyId,'.branch-cards');assert.equal(await page.locator('[data-main]').count(),0);assert.equal(await page.locator('[data-rename="'+story.branchId+'"]').count(),0);
+ await go('#branches/'+story.storyId,'.branch-cards');assert.equal(await page.locator('[data-main]').count(),0);assert.equal(await page.locator('[data-rename]').count(),0);
+ store.assignStoryManager(story.storyId,bob.id,true);await page.reload();await page.locator('.branch-cards').waitFor();
+ assert.equal(await page.locator('[data-rename]').count(),2);assert.equal(await page.locator('[data-main]').count(),1);
+ store.assignStoryManager(story.storyId,bob.id,false);await page.reload();await page.locator('.branch-cards').waitFor();
+ assert.equal(await page.locator('[data-rename]').count(),0);assert.equal(await page.locator('[data-main]').count(),0);
  assert.deepEqual(errors,[]);
  console.log('PASS: mobile activity, hidden/all views, persisted notifications, branch rename/main switch, preserved route, unauthorized UI');
 } finally {await browser.close();await new Promise(r=>server.close(r));store.close();}
