@@ -1,9 +1,12 @@
+import { editorSettings, updateEditors, editorCandidates } from './chapter-editors.mjs';
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { timingSafeEqual } from 'node:crypto';
 import { Store, AppError } from './store.mjs';
+import { notificationSettings, setNotificationSettings, startNotifications } from './notifications.mjs';
+import { recentActivity } from './activity.mjs';
 import { rpc } from './mcp.mjs';
 import { authSettings, OidcAuth, cookie, sessionCookie, appBasePath } from './auth.mjs';
 
@@ -113,7 +116,7 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
         }
         if (!user) throw new AppError('ログインしてください。',401);
         // A different tab may have replaced this browser's session cookie.
-        if (!['GET','HEAD'].includes(req.method) && req.headers['x-novel-user'] !== undefined && req.headers['x-novel-user'] !== String(user.id)) throw new AppError('別のユーザーに切り替わりました。下書きを保存したまま、画面を再読み込みしてください。',409);
+        if (!['GET','HEAD'].includes(req.method) && req.headers['x-novel-user'] !== undefined && req.headers['x-novel-user'] !== String(user.id)) { const error=new AppError('別のユーザーに切り替わりました。下書きを保存したまま、画面を再読み込みしてください。',409);error.code='session_user_changed';throw error; }
         if (req.method !== 'GET' && !req.headers['content-type']?.includes('application/json')) throw new AppError('application/jsonで送信してください。',415);
         if (url.pathname === '/api/logout' && req.method === 'POST') {
           // Revoke locally even if Keycloak is temporarily unavailable.
@@ -123,15 +126,24 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
           res.setHeader('Set-Cookie',sessionCookie('',{secure:secureCookies}));
           return send(200,{ok:true,...(logoutUrl ? {logoutUrl} : {})});
         }
+        if (url.pathname === '/api/me/notifications' && req.method === 'GET') return send(200,notificationSettings(store,user.id));
+        if (url.pathname === '/api/me/notifications' && req.method === 'PATCH') return send(200,setNotificationSettings(store,user.id,await body(req)));
+        if (url.pathname === '/api/activity' && req.method === 'GET') return send(200,{updates:recentActivity(store,{includeHidden:url.searchParams.get('view')==='all',limit:Number(url.searchParams.get('limit')||10)})});
         if (url.pathname === '/api/stories' && req.method === 'GET') return send(200,{stories:store.listStories({query:url.searchParams.get('q') || '',sort:url.searchParams.get('sort') || 'new',limit:Number(url.searchParams.get('limit') || 50),offset:Number(url.searchParams.get('offset') || 0),includeHidden:url.searchParams.get('view')==='all'})});
         if (url.pathname === '/api/stories' && req.method === 'POST') return send(201,store.createStory(user.id,await body(req)));
-        const match = url.pathname.match(/^\/api\/(stories|chapters|branches|comments)\/([1-9]\d*)(?:\/(fork|alternate|like|chapters|path|reorder|export|comments))?$/);
+        const match = url.pathname.match(/^\/api\/(stories|chapters|branches|comments)\/([1-9]\d*)(?:\/(fork|alternate|like|chapters|path|reorder|export|comments|main-branch|editors|editor-candidates|composition))?$/);
         if (match) {
           const [,kind,rawId,action] = match, id = Number(rawId);
           if (!Number.isSafeInteger(id)) throw new AppError('IDが不正です。');
+          if (kind==='chapters'&&action==='editor-candidates'&&req.method==='GET')return send(200,editorCandidates(store,user.id,id,url.searchParams.get('q')||''));
+          if (kind==='chapters'&&action==='editors'&&req.method==='GET')return send(200,editorSettings(store,user.id,id));
+          if (kind==='chapters'&&action==='editors'&&req.method==='PATCH')return send(200,updateEditors(store,user.id,id,await body(req)));
+          if (kind==='branches'&&!action&&req.method==='PATCH')return send(200,store.renameBranch(user.id,id,await body(req)));
+          if (kind==='stories'&&action==='main-branch'&&req.method==='PATCH')return send(200,store.selectMainBranch(user.id,id,await body(req)));
           if (kind==='comments'&&!action&&req.method==='DELETE')return send(200,store.deleteComment(user.id,id));
           if (kind==='chapters'&&action==='comments'&&req.method==='GET')return send(200,store.comments(id,{before:Number(url.searchParams.get('before')||0)}));
           if (kind==='chapters'&&action==='comments'&&req.method==='POST')return send(201,store.addComment(user.id,id,await body(req)));
+          if (kind==='branches'&&action==='composition'&&req.method==='PUT')return send(200,store.saveBranchComposition(user.id,id,await body(req)));
           if (kind==='branches'&&action==='reorder'&&req.method==='PUT')return send(200,store.reorder(user.id,id,await body(req)));
           if (kind==='branches'&&action==='export'&&req.method==='GET')return send(200,store.exportBranch(id));
           if (req.method === 'PATCH' && !action && kind === 'stories') return send(200,store.updateStory(user.id,id,await body(req)));
@@ -139,7 +151,7 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
           if (req.method === 'DELETE' && !action && kind === 'chapters') return send(200,store.deleteChapter(user.id,id,await body(req)));
           if (req.method === 'PATCH' && !action && kind === 'chapters') return send(200,store.edit(user.id,id,await body(req)));
           if (req.method === 'POST' && kind === 'chapters' && action === 'alternate') return send(201,store.alternate(user.id,id,await body(req)));
-          if (req.method === 'GET' && !action && kind === 'chapters') return send(200,store.chapter(id,user.id));
+          if (req.method === 'GET' && !action && kind === 'chapters') return send(200,store.chapter(id,user.id,Number(url.searchParams.get('branch')||0)));
           if (req.method === 'GET' && kind === 'branches' && action === 'path') return send(200,{chapters:store.path(id)});
           if (req.method === 'POST' && kind === 'chapters' && action === 'fork') return send(201,store.fork(user.id,id,await body(req)));
           if (req.method === 'PUT' && kind === 'chapters' && action === 'like') return send(200,store.like(user.id,id,(await body(req)).liked));
@@ -155,7 +167,7 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
       send(404,{error:'見つかりません。'});
     } catch(e) {
       if (!(e instanceof AppError)) console.error(e);
-      if (!res.headersSent) send(e instanceof AppError ? e.status : 500,{error:e instanceof AppError ? e.message : 'サーバーエラーが発生しました。'});
+      if (!res.headersSent) send(e instanceof AppError ? e.status : 500,{error:e instanceof AppError ? e.message : 'サーバーエラーが発生しました。',...(e instanceof AppError && e.code==='session_user_changed' ? {code:e.code} : {})});
       else res.end();
     }
   });
@@ -165,8 +177,9 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const store = new Store();
   const server = createApp({store});
+  const stopNotifications = startNotifications(store);
   const {values} = parseArgs({options:{host:{type:'string'},port:{type:'string'},strictPort:{type:'boolean'}}});
   const port = Number(values.port || process.env.PORT || 3000), host = values.host || process.env.HOST || '127.0.0.1';
   server.listen(port,host,()=>console.log(`Novel Branches: http://${host}:${port}`));
-  for (const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>{server.close(()=>{store.close();process.exit(0);});server.closeIdleConnections();});
+  for (const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>{server.close(async()=>{await stopNotifications();store.close();process.exit(0);});server.closeIdleConnections();});
 }

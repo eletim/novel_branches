@@ -22,7 +22,7 @@ test('文字数はUnicode文字・空白を数え改行を除き、作品集計�
  assert.equal(s.exportBranch(fork.branchId).text,'作品\n\n第1話　始まり\n\nあ😀\nい\r\n う\n\n第2話　二話\n\n二話\n\n第3話　別の三話\n\n別😀');
  }finally{s.close();}
 });
-test('話数の入れ替えは管理者のみ。ID・本文・作者・票・コメントを保持し古い順番と編集を拒否',()=>{
+test('話数の入れ替えは管理者のみ。本文の版と独立し、ID・作者・票・コメントを保持し古い順番を拒否',()=>{
  const {s,a,b,r,second,third}=fixture();try{
  s.like(b.id,second.chapterId,true);s.addComment(b.id,second.chapterId,{body:'感想'});
  const original=s.path(r.branchId).map(c=>c.id),order=[third.chapterId,r.chapterId,second.chapterId],input={expectedPathIds:original,chapterIds:order};
@@ -31,7 +31,8 @@ test('話数の入れ替えは管理者のみ。ID・本文・作者・票・コ
  assert.deepEqual(s.path(r.branchId).map(c=>c.id),order);
  const after=s.chapter(second.chapterId);for(const key of ['id','body','author_id','likes','comment_count'])assert.equal(after[key],before[key]);
  assert.throws(()=>s.reorder(a.id,r.branchId,input),e=>e.status===409);
- assert.throws(()=>s.edit(b.id,second.chapterId,{title:'stale',body:'stale',expectedRevision:before.revision}),e=>e.status===409);
+ assert.equal(after.revision,before.revision);
+ assert.equal(s.edit(b.id,second.chapterId,{title:'本文だけ編集',body:'独立した編集',expectedRevision:before.revision}).revision,before.revision+1);
  assert.equal(s.db.prepare('PRAGMA foreign_key_check').all().length,0);
  }finally{s.close();}
 });
@@ -42,12 +43,14 @@ test('共有部分を固定して末尾のみ並べ替え、入れ子の全経�
  assert.deepEqual(reorderableChapters(s.story(r.storyId),r.branchId).map(c=>c.id),[second.chapterId,third.chapterId]);
  assert.throws(()=>s.reorder(a.id,r.branchId,{expectedPathIds:ids,chapterIds:ids.reverse()}),e=>e.status===409);
  s.reorder(a.id,r.branchId,{expectedPathIds:s.path(r.branchId).map(c=>c.id),chapterIds:[third.chapterId,second.chapterId]});
- assert.deepEqual(s.path(nested.branchId),before);assert.equal(s.chapter(third.chapterId).parent_id,r.chapterId);
+ assert.deepEqual(s.path(nested.branchId),before);assert.equal(s.chapter(third.chapterId).parent_id,second.chapterId);
  const stale=s.path(r.branchId).map(c=>c.id);append(r.branchId,second.chapterId,'四話');
  assert.throws(()=>s.reorder(a.id,r.branchId,{expectedPathIds:stale,chapterIds:[second.chapterId,third.chapterId]}),e=>e.status===409);
- // A newly-created fork freezes additional chapters even without changing the selected path.
+ // Another branch no longer freezes this branch's independent publication order.
  const latest=s.path(r.branchId).map(c=>c.id);s.fork(b.id,second.chapterId,{title:'同時の分岐',body:'保持'});
- assert.throws(()=>s.reorder(a.id,r.branchId,{expectedPathIds:latest,chapterIds:latest.slice(1).reverse()}),e=>e.status===409);
+ const newForkPath=s.path(s.story(r.storyId).branches.at(-1).id);
+ s.reorder(a.id,r.branchId,{expectedPathIds:latest,chapterIds:latest.slice(1).reverse()});
+ assert.deepEqual(s.path(s.story(r.storyId).branches.at(-1).id),newForkPath);
  }finally{s.close();}
 });
 test('コメントは話に属しカーソルでページ送り、本人のみ削除・再起動後も保存',()=>{
@@ -58,7 +61,7 @@ test('コメントは話に属しカーソルでページ送り、本人のみ�
  const p=s.comments(r.chapterId);assert.equal(p.comments.length,30);assert.equal(s.comments(r.chapterId,{before:p.nextBefore}).comments.length,2);assert.equal(s.comments(second.chapterId).comments.length,0);
  assert.throws(()=>s.deleteComment(a.id,p.comments[0].id),e=>e.status===403);
  s.deleteComment(b.id,p.comments[0].id);s.close();s=new Store(join(dir,'db'));
- assert.equal(s.chapter(r.chapterId).comment_count,31);assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,8);
+ assert.equal(s.chapter(r.chapterId).comment_count,31);assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,10);
  assert.throws(()=>s.comments(r.chapterId,{before:-1}));assert.throws(()=>s.addComment(a.id,9999,{body:'不存在'}),e=>e.status===404);
  }finally{s.close();rmSync(dir,{recursive:true,force:true});}
 });

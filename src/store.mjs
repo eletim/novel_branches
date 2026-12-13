@@ -1,4 +1,6 @@
-import { reorderableChapters } from '../public/reading.mjs';
+import { migrateNotifications, enqueueContinuation } from './notifications.mjs';
+import { migrateBranchComposition, pathIds, replacePath, sourcePath, saveComposition } from './branch-composition.mjs';
+import { migrateEditors, canEditChapter, chapterEditors } from './chapter-editors.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -55,6 +57,8 @@ export class Store {
       this.db.exec(`UPDATE chapters SET author_id=(SELECT author_id FROM branches WHERE branches.id=chapters.branch_id) WHERE author_id IS NULL;
         UPDATE chapters SET updated_at=created_at WHERE updated_at IS NULL;
         `);
+      const branchColumns=new Set(this.db.prepare('PRAGMA table_info(branches)').all().map(c=>c.name));
+      if(!branchColumns.has('revision'))this.db.exec('ALTER TABLE branches ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
       const storyColumns=new Set(this.db.prepare('PRAGMA table_info(stories)').all().map(c=>c.name));
       if(!storyColumns.has('hidden_from_home'))this.db.exec('ALTER TABLE stories ADD COLUMN hidden_from_home INTEGER NOT NULL DEFAULT 0 CHECK(hidden_from_home IN (0,1))');
       if(!storyColumns.has('main_branch_id'))this.db.exec('ALTER TABLE stories ADD COLUMN main_branch_id INTEGER REFERENCES branches(id)');
@@ -70,7 +74,10 @@ export class Store {
         CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY AUTOINCREMENT,chapter_id INTEGER NOT NULL REFERENCES chapters(id),author_id INTEGER NOT NULL REFERENCES users(id),body TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
         CREATE INDEX IF NOT EXISTS comments_chapter ON comments(chapter_id,id);
         CREATE TABLE IF NOT EXISTS retired_ids(kind TEXT NOT NULL,id INTEGER NOT NULL,PRIMARY KEY(kind,id));
-        PRAGMA user_version=8;`);
+        PRAGMA user_version=10;`);
+      migrateNotifications(this.db);
+      migrateEditors(this.db);
+      migrateBranchComposition(this.db);
     });
   }
   close() { this.db.close(); }
@@ -164,12 +171,60 @@ export class Store {
     if (!s) throw new AppError('作品が見つかりません。',404);
     s.branches = this.db.prepare(`SELECT b.*,u.display_name author,(SELECT COUNT(*) FROM likes l JOIN chapters c ON l.chapter_id=c.id WHERE c.branch_id=b.id) likes FROM branches b JOIN users u ON u.id=b.author_id WHERE b.story_id=? ORDER BY b.id`).all(id);
     s.chapters = this.db.prepare(`SELECT c.id,c.branch_id,c.parent_id,c.title,length(replace(replace(c.body,char(10),''),char(13),'')) character_count,c.created_at,c.updated_at,c.revision,c.author_id,u.display_name author,(SELECT COUNT(*) FROM likes l WHERE l.chapter_id=c.id) likes FROM chapters c JOIN branches b ON b.id=c.branch_id JOIN users u ON u.id=c.author_id WHERE b.story_id=? ORDER BY c.id`).all(id);
+    for(const branch of s.branches)branch.chapter_ids=pathIds(this,branch.id);
+    for(const chapter of s.chapters)chapter.editors=chapterEditors(this,chapter.id);
     s.character_count=s.chapters.reduce((sum,c)=>sum+c.character_count,0);
-    if(viewer)s.can_manage=this.canManageStory(viewer,id);
+    if(viewer){
+      s.can_manage=this.canManageStory(viewer,id);
+      s.can_select_main=s.can_manage;
+      for(const branch of s.branches)branch.can_rename=this.canRenameBranch(viewer,branch);
+    }
     return s;
   }
   canManageStory(userId,storyId) {
     return !!this.db.prepare('SELECT 1 FROM stories s WHERE s.id=? AND (s.author_id=? OR EXISTS(SELECT 1 FROM story_managers m WHERE m.story_id=s.id AND m.user_id=?))').get(storyId,userId,userId);
+  }
+  canRenameBranch(userId,branch) {
+    return this.canManageStory(userId,branch.story_id);
+  }
+  renameBranch(userId,id,input) {
+    return this.transaction(()=>{
+      const branch=this.db.prepare('SELECT * FROM branches WHERE id=?').get(id);
+      if(!branch)throw new AppError('分岐が見つかりません。',404);
+      if(!this.canRenameBranch(userId,branch))throw new AppError('分岐名の変更権限がありません。',403);
+      if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['title','expectedRevision'].includes(k)))throw new AppError('分岐名の指定が不正です。');
+      if(!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<1)throw new AppError('編集元の版を指定してください。');
+      if(input.expectedRevision!==branch.revision)throw new AppError('分岐名が更新されています。入力を控え、最新の一覧を確認してください。',409);
+      const title=text(input.title,'分岐名',120);
+      if(title!==branch.title){
+        this.db.prepare('UPDATE branches SET title=?,revision=revision+1 WHERE id=? AND revision=?').run(title,id,input.expectedRevision);
+        this.touchStoryMetadata(branch.story_id);
+      }
+      return this.story(branch.story_id,userId);
+    });
+  }
+  selectMainBranch(userId,id,input) {
+    return this.transaction(()=>{
+      const story=this.db.prepare('SELECT * FROM stories WHERE id=?').get(id);
+      if(!story)throw new AppError('作品が見つかりません。',404);
+      if(!this.canManageStory(userId,id))throw new AppError('本編の切替権限がありません。',403);
+      if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['branchId','expectedRevision'].includes(k)))throw new AppError('本編の指定が不正です。');
+      if(!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<1)throw new AppError('編集元の版を指定してください。');
+      if(input.expectedRevision!==story.revision)throw new AppError('作品情報が更新されています。最新の一覧を確認してください。',409);
+      if(!Number.isSafeInteger(input.branchId)||input.branchId<1)throw new AppError('本編の分岐を指定してください。');
+      const branch=this.db.prepare('SELECT id FROM branches WHERE id=? AND story_id=?').get(input.branchId,id);
+      if(!branch)throw new AppError('この作品の分岐が見つかりません。',404);
+      if(story.main_branch_id!==branch.id){
+        this.db.prepare('UPDATE stories SET main_branch_id=? WHERE id=?').run(branch.id,id);
+        this.touchStoryMetadata(id);
+      }
+      return this.story(id,userId);
+    });
+  }
+  touchStoryMetadata(id) {
+    const story=this.db.prepare('SELECT updated_at,created_at FROM stories WHERE id=?').get(id);
+    const updatedAt=new Date(Math.max(Date.now(),Date.parse(story.updated_at||story.created_at)+1)).toISOString();
+    this.db.prepare('UPDATE stories SET updated_at=?,revision=revision+1 WHERE id=?').run(updatedAt,id);
   }
   storyManagers(storyId) {
     const story=this.db.prepare('SELECT author_id FROM stories WHERE id=?').get(storyId);
@@ -218,22 +273,24 @@ export class Store {
       return this.story(id,userId);
     });
   }
-  chapter(id, viewer = 0) {
+  chapter(id, viewer = 0, branchId = 0) {
     const c = this.db.prepare(`SELECT c.*,length(replace(replace(c.body,char(10),''),char(13),'')) character_count,(SELECT COUNT(*) FROM comments WHERE chapter_id=c.id) comment_count,b.story_id,b.title branch_title,u.display_name author,(SELECT COUNT(*) FROM likes WHERE chapter_id=c.id) likes,EXISTS(SELECT 1 FROM likes WHERE chapter_id=c.id AND user_id=?) liked FROM chapters c JOIN branches b ON b.id=c.branch_id JOIN users u ON u.id=c.author_id WHERE c.id=?`).get(viewer, id);
     if (!c) throw new AppError('話が見つかりません。',404);
-    c.children = this.db.prepare('SELECT c.id,c.title,c.branch_id,c.parent_id,c.author_id,c.updated_at,c.revision,b.title branch_title,u.display_name author FROM chapters c JOIN branches b ON b.id=c.branch_id JOIN users u ON u.id=c.author_id WHERE c.parent_id=? ORDER BY c.id').all(id);
-    if(viewer)c.deletion=this.chapterDeletion(c,viewer);
+    if(!Number.isSafeInteger(branchId)||branchId<0)throw new AppError('経路の指定が不正です。');
+    if(branchId&&!this.db.prepare('SELECT 1 FROM branch_chapters WHERE branch_id=? AND chapter_id=?').get(branchId,id))throw new AppError('この経路に話がありません。',404);
+    c.children = this.db.prepare(`SELECT c.id,c.title,n.branch_id,? parent_id,c.author_id,c.updated_at,c.revision,b.title branch_title,u.display_name author FROM branch_chapters here JOIN branch_chapters n ON n.branch_id=here.branch_id AND n.position=here.position+1 JOIN chapters c ON c.id=n.chapter_id JOIN branches b ON b.id=n.branch_id JOIN users u ON u.id=c.author_id WHERE here.chapter_id=? AND (?=0 OR here.branch_id=?) ORDER BY n.branch_id`).all(id,id,branchId,branchId);
+    if(!branchId)c.children=c.children.filter((child,index,all)=>all.findIndex(other=>other.id===child.id)===index);
+    c.reading_branch_id=branchId||null;c.reading_previous_id=null;c.reading_next_id=null;
+    if(branchId){const ids=pathIds(this,branchId),position=ids.indexOf(id);c.reading_previous_id=ids[position-1]||null;c.reading_next_id=ids[position+1]||null;}
+    c.editors=chapterEditors(this,id);
+    if(viewer){c.deletion=this.chapterDeletion(c,viewer);c.can_edit=canEditChapter(this,viewer,c);c.can_manage_editors=c.author_id===viewer;}
     return c;
   }
   path(branchId) {
-    const branch = this.db.prepare('SELECT * FROM branches WHERE id=?').get(branchId);
-    if (!branch) throw new AppError('分岐が見つかりません。',404);
-    return this.db.prepare(`WITH RECURSIVE path(id,parent_id,depth) AS (
-      SELECT id,parent_id,0 FROM chapters WHERE id=?
-      UNION ALL SELECT c.id,c.parent_id,p.depth+1 FROM chapters c JOIN path p ON c.id=p.parent_id
-      ) SELECT c.id,c.parent_id,c.title,c.branch_id,c.author_id,c.created_at,c.updated_at,c.revision,u.display_name author
-      FROM path p JOIN chapters c ON c.id=p.id JOIN users u ON u.id=c.author_id ORDER BY p.depth DESC`).all(branch.head_id);
+    if(!this.db.prepare('SELECT 1 FROM branches WHERE id=?').get(branchId))throw new AppError('分岐が見つかりません。',404);
+    return this.db.prepare(`SELECT c.id,c.parent_id,c.title,c.branch_id,c.author_id,c.created_at,c.updated_at,c.revision,u.display_name author FROM branch_chapters p JOIN chapters c ON c.id=p.chapter_id JOIN users u ON u.id=c.author_id WHERE p.branch_id=? ORDER BY p.position`).all(branchId);
   }
+  saveBranchComposition(userId,branchId,input) {return saveComposition(this,userId,branchId,input);}
 
   createStory(userId, input) {
     const title = text(input.title, '作品名', 120), summary = text(input.summary || '', 'あらすじ', 2000, 0);
@@ -251,7 +308,8 @@ export class Store {
   }
   insertChapter(branchId, parent, title, body, userId) {
     const id = Number(this.db.prepare('INSERT INTO chapters(id,branch_id,parent_id,title,body,author_id,updated_at) VALUES(?,?,?,?,?,?,strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\'))').run(this.nextContentId('chapters'),branchId,parent,title,body,userId).lastInsertRowid);
-    this.db.prepare('UPDATE branches SET head_id=? WHERE id=?').run(id, branchId);
+    replacePath(this,branchId,[...pathIds(this,branchId),id]);
+    enqueueContinuation(this,id,parent,userId);
     return id;
   }
   append(userId, branchId, input) {
@@ -259,6 +317,7 @@ export class Store {
     return this.transaction(() => {
       const branch = this.db.prepare('SELECT * FROM branches WHERE id=?').get(branchId);
       if (!branch) throw new AppError('分岐が見つかりません。',404);
+      if(input.expectedPathRevision!==undefined&&input.expectedPathRevision!==branch.path_revision)throw new AppError('経路が更新されています。再読み込みして確認してください。',409);
       if (input.expectedHeadId !== branch.head_id) throw new AppError('別の話が追加されています。再読み込みして確認してください。',409);
       return { storyId: branch.story_id, branchId, chapterId: this.insertChapter(branchId,branch.head_id,title,body,userId) };
     });
@@ -266,23 +325,25 @@ export class Store {
   fork(userId, chapterId, input) {
     const branchTitle = text(input.branchTitle || ('分岐：'+String(input.title||'')).slice(0,120), '分岐名',120), title = text(input.title,'話のタイトル',120), body = text(input.body,'本文',100000);
     return this.transaction(() => {
-      const source = this.chapter(chapterId);
+      const source = this.chapter(chapterId),prefix=sourcePath(this,source,input);
       const branchId = Number(this.db.prepare('INSERT INTO branches(id,story_id,title,author_id,fork_chapter_id) VALUES(?,?,?,?,?)').run(this.nextContentId('branches'),source.story_id,branchTitle,userId,chapterId).lastInsertRowid);
+      replacePath(this,branchId,prefix,{bump:false});
       return { storyId: source.story_id, branchId, chapterId: this.insertChapter(branchId,chapterId,title,body,userId) };
     });
   }
   alternate(userId, chapterId, input) {
     const title=text(input.title,'話のタイトル',120),body=text(input.body,'本文',100000);
     return this.transaction(()=>{
-      const source=this.chapter(chapterId);
-      const branchId=Number(this.db.prepare('INSERT INTO branches(id,story_id,title,author_id,fork_chapter_id) VALUES(?,?,?,?,?)').run(this.nextContentId('branches'),source.story_id,('別案：'+title).slice(0,120),userId,source.parent_id).lastInsertRowid);
-      return {storyId:source.story_id,branchId,chapterId:this.insertChapter(branchId,source.parent_id,title,body,userId)};
+      const source=this.chapter(chapterId),prefix=sourcePath(this,source,input).slice(0,-1),parent=prefix.at(-1)||null;
+      const branchId=Number(this.db.prepare('INSERT INTO branches(id,story_id,title,author_id,fork_chapter_id) VALUES(?,?,?,?,?)').run(this.nextContentId('branches'),source.story_id,('別案：'+title).slice(0,120),userId,parent).lastInsertRowid);
+      replacePath(this,branchId,prefix,{bump:false});
+      return {storyId:source.story_id,branchId,chapterId:this.insertChapter(branchId,parent,title,body,userId)};
     });
   }
   edit(userId, chapterId, input) {
     return this.transaction(()=>{
       const chapter=this.chapter(chapterId);
-      if(chapter.author_id!==userId)throw new AppError('この話を編集できるのは制作者だけです。',403);
+      if(!canEditChapter(this,userId,chapter))throw new AppError('この話を編集できるのは作者と登録編集者だけです。',403);
       if(Object.keys(input).some(k=>!['title','body','expectedRevision'].includes(k)))throw new AppError('タイトル・本文以外は変更できません。');
       if(!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<1)throw new AppError('編集元の版を指定してください。');
       if(input.expectedRevision!==chapter.revision)throw new AppError('別の編集が保存されています。本文を控え、最新の内容を確認してください。',409);
@@ -295,11 +356,13 @@ export class Store {
   chapterDeletion(chapter,userId) {
     const denied=reason=>({allowed:false,reason});
     if(chapter.author_id!==userId)return denied('削除できるのは、この話の制作者だけです。');
-    if(this.db.prepare('SELECT 1 FROM chapters WHERE parent_id=? LIMIT 1').get(chapter.id)||
+    if(this.db.prepare('SELECT 1 FROM branch_chapters WHERE chapter_id=? AND branch_id<>? LIMIT 1').get(chapter.id,chapter.branch_id)||
+      this.db.prepare('SELECT 1 FROM chapters WHERE parent_id=? LIMIT 1').get(chapter.id)||
       this.db.prepare('SELECT 1 FROM branches WHERE fork_chapter_id=? OR (head_id=? AND id<>?) LIMIT 1').get(chapter.id,chapter.id,chapter.branch_id))return denied('続話や分岐につながる話は削除できません。');
     const branch=this.db.prepare('SELECT * FROM branches WHERE id=?').get(chapter.branch_id);
     if(branch.head_id!==chapter.id)return denied('この経路の最後の話だけ削除できます。');
     const removesBranch=this.db.prepare('SELECT COUNT(*) n FROM chapters WHERE branch_id=?').get(branch.id).n===1;
+    if(!removesBranch&&pathIds(this,branch.id).length===1)return denied('この経路に掲載中の最後の話は削除できません。');
     const story=this.db.prepare('SELECT * FROM stories WHERE id=?').get(branch.story_id);
     const removesStory=removesBranch&&this.db.prepare('SELECT COUNT(*) n FROM branches WHERE story_id=?').get(story.id).n===1;
     if(removesBranch&&!removesStory&&story.main_branch_id===branch.id)return denied('別の経路がある作品では、本編の最後の一話は削除できません。');
@@ -318,7 +381,7 @@ export class Store {
       if(deletion.removesStory&&input.expectedStoryRevision!==story.revision)throw new AppError('作品情報が更新されています。最新の内容を確認してから削除してください。',409);
       // All reference checks and removals share one write transaction; a concurrent
       // continuation, alternative or reorder cannot slip between them.
-      this.db.prepare('UPDATE branches SET head_id=? WHERE id=?').run(deletion.removesBranch?null:chapter.parent_id,chapter.branch_id);
+      replacePath(this,chapter.branch_id,pathIds(this,chapter.branch_id).filter(chapterId=>chapterId!==id));
       this.db.prepare('DELETE FROM likes WHERE chapter_id=?').run(id);
       this.db.prepare('DELETE FROM comments WHERE chapter_id=?').run(id);
       this.db.prepare('DELETE FROM chapters WHERE id=?').run(id);this.retireId('chapters',id);
@@ -336,19 +399,13 @@ export class Store {
       const branch=this.db.prepare('SELECT * FROM branches WHERE id=?').get(branchId);
       if(!branch)throw new AppError('分岐が見つかりません。',404);
       if(!this.canManageStory(userId,branch.story_id))throw new AppError('話数の入れ替えは作品管理者のみ行えます。',403);
-      const path=this.path(branchId),ids=path.map(c=>c.id);
-      if(!Array.isArray(input.expectedPathIds)||JSON.stringify(ids)!==JSON.stringify(input.expectedPathIds))throw new AppError('話の順番が更新されています。最新の目次を読み直してください。',409);
-      const movable=reorderableChapters(this.story(branch.story_id),branchId),allowed=movable.map(c=>c.id),order=input.chapterIds;
-      if(allowed.length<2)throw new AppError('入れ替えられる話がありません。ほかの経路と共有する話は移動できません。',409);
-      if(!Array.isArray(order)||order.length!==allowed.length||new Set(order).size!==order.length||order.some(id=>!allowed.includes(id)))throw new AppError('ほかの経路と共有しない末尾の話だけを入れ替えてください。',409);
-      if(order.every((id,i)=>id===allowed[i]))return this.story(branch.story_id,userId);
-      let parent=movable[0].parent_id;
-      for(const id of order){
-        this.db.prepare('UPDATE chapters SET parent_id=?,revision=revision+1 WHERE id=?').run(parent,id);
-        parent=id;
-      }
-      this.db.prepare('UPDATE branches SET head_id=? WHERE id=?').run(parent,branchId);
-      this.db.prepare("UPDATE stories SET revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").run(branch.story_id);
+      const ids=pathIds(this,branchId),order=input.chapterIds;
+      if(!Array.isArray(input.expectedPathIds)||JSON.stringify(ids)!==JSON.stringify(input.expectedPathIds)||input.expectedPathRevision!==undefined&&input.expectedPathRevision!==branch.path_revision)throw new AppError('話の順番が更新されています。最新の目次を読み直してください。',409);
+      if(!Array.isArray(order)||!order.length||new Set(order).size!==order.length||order.some(id=>!ids.includes(id)))throw new AppError('掲載中の話の順番を指定してください。');
+      // Legacy callers may send a suffix: preserve the unmentioned prefix in place.
+      const selected=new Set(order),positions=ids.map((id,i)=>selected.has(id)?i:-1).filter(i=>i>=0);
+      const next=[...ids];positions.forEach((position,index)=>next[position]=order[index]);
+      if(JSON.stringify(next)!==JSON.stringify(ids)){replacePath(this,branchId,next);this.touchStoryMetadata(branch.story_id);}
       return this.story(branch.story_id,userId);
     });
   }
