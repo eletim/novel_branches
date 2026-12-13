@@ -116,7 +116,7 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
         }
         if (!user) throw new AppError('ログインしてください。',401);
         // A different tab may have replaced this browser's session cookie.
-        if (!['GET','HEAD'].includes(req.method) && req.headers['x-novel-user'] !== undefined && req.headers['x-novel-user'] !== String(user.id)) throw new AppError('別のユーザーに切り替わりました。下書きを保存したまま、画面を再読み込みしてください。',409);
+        if (!['GET','HEAD'].includes(req.method) && req.headers['x-novel-user'] !== undefined && req.headers['x-novel-user'] !== String(user.id)) { const error=new AppError('別のユーザーに切り替わりました。下書きを保存したまま、画面を再読み込みしてください。',409);error.code='session_user_changed';throw error; }
         if (req.method !== 'GET' && !req.headers['content-type']?.includes('application/json')) throw new AppError('application/jsonで送信してください。',415);
         if (url.pathname === '/api/logout' && req.method === 'POST') {
           // Revoke locally even if Keycloak is temporarily unavailable.
@@ -167,7 +167,7 @@ export function createApp({store = new Store(), mcpToken = process.env.MCP_TOKEN
       send(404,{error:'見つかりません。'});
     } catch(e) {
       if (!(e instanceof AppError)) console.error(e);
-      if (!res.headersSent) send(e instanceof AppError ? e.status : 500,{error:e instanceof AppError ? e.message : 'サーバーエラーが発生しました。'});
+      if (!res.headersSent) send(e instanceof AppError ? e.status : 500,{error:e instanceof AppError ? e.message : 'サーバーエラーが発生しました。',...(e instanceof AppError && e.code==='session_user_changed' ? {code:e.code} : {})});
       else res.end();
     }
   });

@@ -6,8 +6,9 @@ const app = $('#app'), dialog = $('#editor');
 let user, auth = {mode:'local'}, viewGeneration = 0, toastTimer;
 const esc = s => String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let readerSettings=loadReaderSettings();
-function editIcon(id,label) {
-  return `<button class="quiet icon-button edit-entry" id="${id}" title="${label}" aria-label="${label}" aria-haspopup="dialog"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5 4 4M4 20l5-1L20 8a2.8 2.8 0 0 0-4-4L5 15l-1 5Z"/></svg></button>`;
+const compositionDocumentId=crypto.randomUUID();
+function editIcon(id,label,opensDialog=true) {
+  return `<button class="quiet icon-button edit-entry" id="${id}" title="${label}" aria-label="${label}" ${opensDialog?'aria-haspopup="dialog"':''}><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5 4 4M4 20l5-1L20 8a2.8 2.8 0 0 0-4-4L5 15l-1 5Z"/></svg></button>`;
 }
 function applyReaderSettings() {
   document.body.dataset.readerTheme=readerSettings.theme;
@@ -43,7 +44,7 @@ async function api(path,method='GET',data,expectedUserId=user?.id) {
   if(data && path!=='/login' && !user)throw Error('ログインしてください。下書きはこの画面に残っています。');
   const res = await fetch(basePath+'/api'+path,{method,headers:data ? {'Content-Type':'application/json',...(user ? {'X-Novel-User':String(expectedUserId)} : {})} : {},body:data ? JSON.stringify(data) : undefined});
   const result = await res.json();
-  if(!res.ok) {if(res.status===401 && path!='/login') {user=null;nav();} throw Error(result.error || '通信できませんでした。');}
+  if(!res.ok) {if(res.status===401 && path!='/login' && user?.id===expectedUserId) {user=null;nav();} const error=Error(result.error || '通信できませんでした。');error.status=res.status;error.code=result.code;throw error;}
   return result;
 }
 function toast(message) {clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').style.display='block';toastTimer=setTimeout(()=>$('#toast').style.display='none',3500);}
@@ -114,7 +115,7 @@ function storyInfoEditor(story,branchId) {
 async function storyView(id,generation,params) {
   const story=await api('/stories/'+id),{branch,path}=selectReading(story,params.get('branch'));
   if(generation!==viewGeneration)return;
-  app.innerHTML=`<section class="story-toc"><div class="info-top"><a class="back" href="#">← 作品一覧</a><a class="quiet small branch-list-link" href="#branches/${id}">${branchIcon()}<span>ブランチ一覧</span></a><a class="quiet small" id="story-info-link" href="#info/${id}?branch=${branch.id}">作品情報</a></div><h1>${esc(story.title)}</h1><p class="meta story-creator">最初の制作者：${esc(story.author)}</p><p class="summary story-summary">${esc(story.summary)}</p><div class="toc-tools"><span class="meta" title="選択中の経路の本文・改行を除く">${characterLabel(path.reduce((sum,c)=>sum+c.character_count,0))}</span><button class="quiet small" id="copy-path">全文コピー</button>${story.can_manage?editIcon("reorder-chapters","ブランチ構成を編集"):""}<div class="reading-controls">${branchSelect(story,branch)}</div></div><h2 class="sr-only">目次</h2><ol class="toc-list">${path.map((c,i)=>`<li class="toc-item" data-chapter="${c.id}"><div class="toc-row">${episodeRow(c,i,`#chapter/${c.id}?branch=${branch.id}`)}${branchButton('candidates-'+c.id,i+1,candidatesFor(story,c,branch.id).length-1)}</div><div class="toc-candidates" id="candidates-${c.id}" hidden>${candidateRows(story,c,i,branch)}</div></li>`).join('')}</ol></section>`;
+  app.innerHTML=`<section class="story-toc"><div class="info-top"><a class="back" href="#">← 作品一覧</a><a class="quiet small branch-list-link" href="#branches/${id}">${branchIcon()}<span>ブランチ一覧</span></a><a class="quiet small" id="story-info-link" href="#info/${id}?branch=${branch.id}">作品情報</a></div><h1>${esc(story.title)}</h1><p class="meta story-creator">最初の制作者：${esc(story.author)}</p><p class="summary story-summary">${esc(story.summary)}</p><div class="toc-tools"><span class="meta" title="選択中の経路の本文・改行を除く">${characterLabel(path.reduce((sum,c)=>sum+c.character_count,0))}</span><button class="quiet small" id="copy-path">全文コピー</button>${story.can_manage?editIcon("reorder-chapters","ブランチ構成を編集",false):""}<div class="reading-controls">${branchSelect(story,branch)}</div></div><h2 class="sr-only">目次</h2><ol class="toc-list">${path.map((c,i)=>`<li class="toc-item" data-chapter="${c.id}"><div class="toc-row">${episodeRow(c,i,`#chapter/${c.id}?branch=${branch.id}`)}${branchButton('candidates-'+c.id,i+1,candidatesFor(story,c,branch.id).length-1)}</div><div class="toc-candidates" id="candidates-${c.id}" hidden>${candidateRows(story,c,i,branch)}</div></li>`).join('')}</ol></section>`;
   bindBranches();bindBranchSelect(story);
   $('#copy-path').onclick=()=>copyText(()=>api('/branches/'+branch.id+'/export').then(r=>r.text));
   if($('#reorder-chapters'))$('#reorder-chapters').onclick=()=>{location.hash=`#branch-edit/${story.id}/${branch.id}`;};
@@ -267,34 +268,88 @@ async function chapterEditors(chapterId) {
   dialog.showModal();
 }
 async function branchComposition(storyId,branchId,generation) {
-  const story=await api('/stories/'+storyId),branch=story.branches.find(b=>b.id===branchId),editingUserId=user.id;
+  let story=await api('/stories/'+storyId);
+  const branch=story.branches.find(b=>b.id===branchId),actor={...user};
   if(generation!==viewGeneration)return;
   if(!branch)throw Error('ブランチが見つかりません。');
   if(!story.can_manage)throw Error('ブランチ構成の編集権限がありません。');
-  const key=`novel-branches:draft:${editingUserId}:composition:${branchId}`;
-  let draft;try{draft=JSON.parse(localStorage.getItem(key)||'null');}catch{}
-  if(!draft||!Array.isArray(draft.entries))draft={expectedPathRevision:branch.path_revision,requestId:crypto.randomUUID(),entries:branchPath(story,branchId).map(c=>({chapterId:c.id,mode:'share'}))};
+  const baseKey=`novel-branches:draft:${actor.id}:composition:${branchId}`;
+  let previousTabId;try{previousTabId=sessionStorage.getItem(baseKey+':last-document');sessionStorage.setItem(baseKey+':last-document',compositionDocumentId);}catch{}
+  const key=baseKey+':tab:'+compositionDocumentId;
+  let draft,ownExists=false;
+  try{
+    const own=localStorage.getItem(key);ownExists=own!==null;draft=own?JSON.parse(own):null;
+    if(!ownExists&&previousTabId){const previous=localStorage.getItem(baseKey+':tab:'+previousTabId);if(previous!==null){ownExists=true;draft=JSON.parse(previous);}}
+    if(!ownExists){
+      const candidates=[baseKey,...Object.keys(localStorage).filter(k=>k.startsWith(baseKey+':tab:'))].map(k=>{try{return JSON.parse(localStorage.getItem(k));}catch{return null;}}).filter(d=>Array.isArray(d?.entries));
+      draft=candidates.sort((a,b)=>(b._savedAt||0)-(a._savedAt||0))[0];
+    }
+  }catch{}
+  if(!Array.isArray(draft?.entries))draft={expectedPathRevision:branch.path_revision,requestId:crypto.randomUUID(),entries:branchPath(story,branchId).map(c=>({chapterId:c.id,mode:'share'}))};
   const chapters=new Map(story.chapters.map(c=>[c.id,c]));
-  app.innerHTML=`<section class="composition-editor"><a class="back" href="#branches/${storyId}">← ブランチ一覧</a><h1>「${esc(branch.title)}」の構成を編集</h1><p class="hint">話を並べ替えたり、このブランチから外したりできます。外した話の本文・作者・URLは残ります。＋から、同じ作品の別ブランチにある話をコピーして追加できます。</p><p class="hint">コピーは元の作者を引き継ぐ別の話です。あなたがコピー先の編集者となり、元の話を変えずに編集できます。グッド・コメントはコピーしません。</p><div id="composition-rows"></div><div class="form-actions"><span class="hint" id="composition-status" role="status">下書きはこのブラウザに保存されます。</span><button id="save-composition">構成を保存</button><button class="secondary" id="cancel-composition">変更を取り消す</button></div><p class="error" role="alert" id="composition-error"></p></section>`;
-  const persist=()=>{try{localStorage.setItem(key,JSON.stringify(draft));$('#composition-status').textContent='下書き保存済み。構成を保存するまで公開内容は変わりません。';}catch{$('#composition-status').textContent='下書きを保存できません。この画面を閉じる前に内容を控えてください。';}};
-  const changed=()=>{draft.requestId=crypto.randomUUID();persist();draw();};
+  let busy=false,pickerBusy=false,storageFailed=false;
+  app.innerHTML=`<section class="composition-editor"><a class="back" href="#branches/${storyId}">← ブランチ一覧</a><h1>「${esc(branch.title)}」の構成を編集</h1><p class="hint">話を並べ替えたり、このブランチから外したりできます。外した話の本文・作者・URLは残ります。＋から、同じ作品の別ブランチにある話をコピーして追加できます。</p><p class="hint">コピーは元の作者を引き継ぐ別の話です。あなたがコピー先の編集者となり、元の話を変えずに編集できます。グッド・コメントはコピーしません。</p><div id="composition-rows"></div><div class="form-actions"><span class="hint" id="composition-status" role="status"></span><button id="save-composition">構成を保存</button><button class="secondary" id="cancel-composition">変更を取り消す</button></div><p class="error" role="alert" id="composition-error"></p><p class="hint"><a href="#story/${storyId}?branch=${branchId}">現在公開されている構成を見る</a><span id="composition-login"></span></p></section>`;
+  const section=$('.composition-editor'),current=()=>generation===viewGeneration&&section.isConnected;
+  const find=selector=>section.querySelector(selector);
+  const sync=()=>{
+    if(!current())return;
+    const locked=busy||pickerBusy||!!draft._pending;
+    for(const control of find('#composition-rows').querySelectorAll('button'))control.disabled=locked||control.dataset.boundary==='true';
+    find('#cancel-composition').disabled=locked;
+    find('#save-composition').disabled=busy||pickerBusy||!user||user.id!==actor.id;
+    find('#save-composition').textContent=draft._pending?'保存結果を確認':'構成を保存';
+    find('#composition-status').textContent=(storageFailed?'このタブの下書きを保存できません。画面を閉じたり移動したりせず、内容を控えてください。 ':'')+(busy?'保存結果を確認しています。':draft._pending?'保存結果は未確認です。公開内容が変更されている可能性があります。「保存結果を確認」で同じ内容の結果を確認してから編集・取消してください。':'このタブの下書きです。「構成を保存」するまで変更は公開されません。');
+    find('#composition-login').innerHTML=!user?` · <a href="${auth.mode==='oidc'?basePath+'/auth/login':'#'}">再ログインして保存結果を確認</a>`:'';
+  };
+  const persist=()=>{try{draft._savedAt=Date.now();localStorage.setItem(key,JSON.stringify(draft));storageFailed=false;}catch{storageFailed=true;}sync();};
+  // A closed marker prevents this tab from adopting another tab's unfinished draft on return.
+  const closeDraft=()=>{try{localStorage.setItem(key,JSON.stringify({_closed:true,_savedAt:Date.now()}));}catch{storageFailed=true;}};
+  const changed=()=>{if(!current()||busy||pickerBusy||draft._pending)return;draft.requestId=crypto.randomUUID();persist();draw();};
   const addButton=i=>`<button class="quiet insert-chapter" data-insert="${i}" aria-label="${i===0?'先頭':i+'話の後'}に話をコピーして追加">＋ <span>話を追加</span></button>`;
   const draw=()=>{
-    $('#composition-rows').innerHTML=addButton(0)+draft.entries.map((entry,i)=>{const c=chapters.get(entry.chapterId);return `<div class="composition-row" data-row="${i}"><div><span class="meta">第${i+1}話${entry.mode==='copy'?' · コピー予定':''}</span><h2>${esc(c?.title||'見つからない話')}</h2><p class="meta">作者：${esc(c?.author||'不明')}${entry.mode==='copy'?(c?.author_id===user.id?'':` · 編集者：${esc(user.display_name)}`):c?.editors?.length?` · 編集者：${c.editors.map(e=>esc(e.display_name)).join('、')}`:''}</p></div><div class="composition-actions"><button class="quiet" data-up="${i}" aria-label="第${i+1}話を前へ" ${i===0?'disabled':''}>↑</button><button class="quiet" data-down="${i}" aria-label="第${i+1}話を後ろへ" ${i===draft.entries.length-1?'disabled':''}>↓</button><button class="quiet small" data-detach="${i}">このブランチから外す</button></div></div>${addButton(i+1)}`;}).join('');
-    for(const button of document.querySelectorAll('[data-up],[data-down]'))button.onclick=()=>{const i=Number(button.dataset.up??button.dataset.down),j=i+(button.dataset.up===undefined?1:-1);[draft.entries[i],draft.entries[j]]=[draft.entries[j],draft.entries[i]];changed();document.querySelector(`[data-row="${j}"] button:not(:disabled)`)?.focus();};
-    for(const button of document.querySelectorAll('[data-detach]'))button.onclick=()=>{draft.entries.splice(Number(button.dataset.detach),1);changed();};
-    for(const button of document.querySelectorAll('[data-insert]'))button.onclick=()=>chooseCopy(Number(button.dataset.insert));
+    if(!current())return;
+    find('#composition-rows').innerHTML=addButton(0)+draft.entries.map((entry,i)=>{const c=chapters.get(entry.chapterId);return `<div class="composition-row" data-row="${i}"><div><span class="meta">第${i+1}話${entry.mode==='copy'?' · コピー予定':''}</span><h2>${esc(c?.title||'見つからない話')}</h2><p class="meta">作者：${esc(c?.author||'不明')}${entry.mode==='copy'?(c?.author_id===actor.id?'':` · 編集者：${esc(actor.display_name)}`):c?.editors?.length?` · 編集者：${c.editors.map(e=>esc(e.display_name)).join('、')}`:''}</p>${entry.mode==='copy'&&c?.revision!==entry.expectedRevision?'<p class="hint">コピー元が更新されています。最新の本文を確認して選び直してください。</p>':''}</div><div class="composition-actions"><button class="quiet" data-up="${i}" data-boundary="${i===0}" aria-label="第${i+1}話を前へ">↑</button><button class="quiet" data-down="${i}" data-boundary="${i===draft.entries.length-1}" aria-label="第${i+1}話を後ろへ">↓</button>${entry.mode==='copy'?`<button class="quiet small" data-reselect="${i}">コピー元を選び直す</button>`:''}<button class="quiet small" data-detach="${i}">このブランチから外す</button></div></div>${addButton(i+1)}`;}).join('');
+    for(const button of section.querySelectorAll('[data-up],[data-down]'))button.onclick=()=>{if(busy||draft._pending)return;const i=Number(button.dataset.up??button.dataset.down),j=i+(button.dataset.up===undefined?1:-1);[draft.entries[i],draft.entries[j]]=[draft.entries[j],draft.entries[i]];changed();find(`[data-row="${j}"] button:not(:disabled)`)?.focus();};
+    for(const button of section.querySelectorAll('[data-detach]'))button.onclick=()=>{if(busy||draft._pending)return;draft.entries.splice(Number(button.dataset.detach),1);changed();};
+    for(const button of section.querySelectorAll('[data-insert]'))button.onclick=()=>chooseCopy(Number(button.dataset.insert));
+    for(const button of section.querySelectorAll('[data-reselect]'))button.onclick=()=>chooseCopy(Number(button.dataset.reselect),true);
+    sync();
   };
-  const chooseCopy=index=>{
-    if(dialog.open)dialog.close();const sources=story.branches.filter(b=>b.id!==branchId);
-    dialog.innerHTML=`<div class="dialog-head"><h2>別ブランチの話をコピー</h2><button class="quiet icon-button" id="close-copy-picker" aria-label="閉じる">×</button></div><p class="hint">元の話は変わりません。保存時に独立した話として追加します。</p>${sources.length?`<label for="copy-source-branch">コピー元ブランチ</label><select id="copy-source-branch">${sources.map(b=>`<option value="${b.id}">${esc(b.title)}</option>`).join('')}</select><ul id="copy-source-chapters"></ul>`:'<p>コピー元にできる別ブランチがありません。</p>'}`;
-    $('#close-copy-picker').onclick=()=>dialog.close();
-    const drawSources=()=>{const source=Number($('#copy-source-branch').value);$('#copy-source-chapters').innerHTML=branchPath(story,source).map(c=>`<li><span>${esc(c.title)} <span class="meta">作者：${esc(c.author)}</span></span><button class="secondary small" data-copy-chapter="${c.id}">この話を追加</button></li>`).join('');for(const button of dialog.querySelectorAll('[data-copy-chapter]'))button.onclick=()=>{const c=chapters.get(Number(button.dataset.copyChapter));draft.entries.splice(index,0,{chapterId:c.id,mode:'copy',expectedRevision:c.revision});dialog.close();changed();};};
-    if(sources.length){$('#copy-source-branch').onchange=drawSources;drawSources();}dialog.showModal();
+  const chooseCopy=async(index,replacing=false)=>{
+    if(!current()||busy||pickerBusy||draft._pending)return;
+    pickerBusy=true;sync();
+    try{
+      const fresh=await api('/stories/'+storyId);if(!current())return;
+      story=fresh;chapters.clear();for(const c of story.chapters)chapters.set(c.id,c);
+      if(!story.can_manage)throw Error('ブランチ構成の編集権限がありません。');
+      if(dialog.open)dialog.close();const sources=story.branches.filter(b=>b.id!==branchId);
+      dialog.innerHTML=`<div class="dialog-head"><h2>別ブランチの話をコピー</h2><button class="quiet icon-button" id="close-copy-picker" aria-label="閉じる">×</button></div><p class="hint">最新の本文を確認して、コピーする版を選んでください。元の話は変わりません。</p>${sources.length?`<label for="copy-source-branch">コピー元ブランチ</label><select id="copy-source-branch">${sources.map(b=>`<option value="${b.id}">${esc(b.title)}</option>`).join('')}</select><ul id="copy-source-chapters"></ul>`:'<p>コピー元にできる別ブランチがありません。</p>'}`;
+      $('#close-copy-picker').onclick=()=>dialog.close();
+      const drawSources=()=>{const source=Number($('#copy-source-branch').value);$('#copy-source-chapters').innerHTML=branchPath(story,source).map(c=>`<li><span>${esc(c.title)} <span class="meta">作者：${esc(c.author)} · 第${c.revision}版</span> <a href="#chapter/${c.id}?branch=${source}" target="_blank" rel="noopener">本文を確認</a></span><button class="secondary small" data-copy-chapter="${c.id}">この版を追加</button></li>`).join('');for(const button of dialog.querySelectorAll('[data-copy-chapter]'))button.onclick=()=>{if(!current())return;const c=chapters.get(Number(button.dataset.copyChapter));draft.entries.splice(index,replacing?1:0,{chapterId:c.id,mode:'copy',expectedRevision:c.revision});dialog.close();changed();};};
+      if(sources.length){$('#copy-source-branch').onchange=drawSources;drawSources();}dialog.showModal();
+    }catch(e){if(current())find('#composition-error').textContent=e.message;}
+    finally{pickerBusy=false;draw();}
   };
-  draw();
-  $('#cancel-composition').onclick=()=>{if(!confirm('保存前の構成変更を取り消しますか？'))return;try{localStorage.removeItem(key);}catch{}location.hash='#branches/'+storyId;};
-  $('#save-composition').onclick=async e=>{const button=e.currentTarget;if(!draft.entries.length){$('#composition-error').textContent='少なくとも一話を掲載してください。';return;}for(const control of app.querySelectorAll('button'))control.disabled=true;persist();$('#composition-error').textContent='';try{await api('/branches/'+branchId+'/composition','PUT',draft,editingUserId);try{localStorage.removeItem(key);}catch{}toast('ブランチ構成を保存しました。');location.hash='#story/'+storyId+'?branch='+branchId;}catch(err){if($('#composition-error'))$('#composition-error').textContent=err.message;}finally{if($('#composition-rows')){draw();$('#save-composition').disabled=false;$('#cancel-composition').disabled=false;}}};
+  draw();persist();
+  window.addEventListener('beforeunload',event=>{if(current()&&storageFailed){event.preventDefault();event.returnValue='';}});
+  find('#cancel-composition').onclick=()=>{if(busy||draft._pending||!confirm('このタブの保存前の構成変更を取り消しますか？'))return;closeDraft();location.hash='#branches/'+storyId;};
+  find('#save-composition').onclick=async()=>{
+    if(busy||pickerBusy||!current())return;
+    if(!draft.entries.length){find('#composition-error').textContent='少なくとも一話を掲載してください。';return;}
+    const wasPending=!!draft._pending;
+    const payload=JSON.parse(JSON.stringify({expectedPathRevision:draft.expectedPathRevision,requestId:draft.requestId,entries:draft.entries}));
+    busy=true;draft._pending=true;persist();find('#composition-error').textContent='';
+    try{
+      await api('/branches/'+branchId+'/composition','PUT',payload,actor.id);
+      closeDraft();
+      if(current()){toast('ブランチ構成を保存しました。');location.hash='#story/'+storyId+'?branch='+branchId;}
+    }catch(err){
+      // An absent response, 5xx, expiry, or revoked access during recovery cannot prove non-acceptance.
+      if(err.status>=400&&err.status<500&&err.status!==401&&err.code!=='session_user_changed'&&!(wasPending&&err.status===403))draft._pending=false;
+      persist();
+      if(current())find('#composition-error').textContent=err.message+(wasPending&&(err.status===403||err.code==='session_user_changed')?' 保存結果を確認できません。現在公開されている構成を確認してください。':'');
+    }finally{busy=false;draw();}
+  };
 }
 async function render() {
   const generation=++viewGeneration;

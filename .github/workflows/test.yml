@@ -48,6 +48,8 @@ jobs:
         run: node scripts/test-issues-browser.mjs
       - name: Branch composition and chapter editor browser regression
         run: node scripts/test-composition-browser.mjs
+      - name: Composition error recovery browser regression
+        run: node scripts/test-composition-recovery.mjs
       - name: Verify access logs omit authentication queries
         run: |
           docker compose --project-name novel-branches-test --env-file deploy/.test/stack.env -f deploy/compose.public.yaml logs nginx | python3 -c "import sys; logs=sys.stdin.read(); assert '/auth/callback?' not in logs; assert 'id_token_hint=' not in logs; print('Access log query check passed')"

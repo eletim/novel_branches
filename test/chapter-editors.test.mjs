@@ -64,7 +64,7 @@ test('editor HTTP APIs bind to authenticated user, reject wrong Origin/session t
   const path=`/api/chapters/${f.chapterId}/editors`,data={userId:f.editor.id,grant:true,expectedEditorRevision:1};
   assert.equal((await request(path,{token:''})).status,401);
   assert.equal((await request(path,{method:'PATCH',data,headers:{Origin:'https://evil.example.test'}})).status,403);
-  assert.equal((await request(path,{method:'PATCH',data,headers:{'X-Novel-User':String(f.editor.id)}})).status,409);
+  const switched=await request(path,{method:'PATCH',data,headers:{'X-Novel-User':String(f.editor.id)}});assert.equal(switched.status,409);const switchedError=await switched.json();assert.equal(switchedError.code,'session_user_changed');assert.match(switchedError.error,/別のユーザー/);
   assert.equal((await request(path,{method:'PATCH',token:editor,data})).status,403);
   assert.equal((await request(path,{method:'PATCH',data})).status,200);
   let info=await(await request(path,{token:editor})).json();assert.equal(info.canManage,false);assert.equal(info.editors[0].id,f.editor.id);assert.equal(info.editors[0].password_hash,undefined);
