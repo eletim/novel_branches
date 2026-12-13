@@ -78,7 +78,9 @@ test('他経路のある本編の最後の一話、更新済みの本文・作�
  s.deleteChapter(b.id,alt.chapterId,args(s,alt.chapterId));
  const second=s.append(b.id,root.branchId,{title:'二話',body:'本文',expectedHeadId:root.chapterId});
  s.reorder(a.id,root.branchId,{expectedPathIds:[root.chapterId,second.chapterId],chapterIds:[second.chapterId,root.chapterId]});
- s.deleteChapter(a.id,root.chapterId,args(s,root.chapterId));
+ // Publication reordering preserves the historical parent relation, so physical deletion remains protected.
+ assert.throws(()=>s.deleteChapter(a.id,root.chapterId,args(s,root.chapterId)),e=>e.status===409);
+ assert.equal(s.chapter(root.chapterId).id,root.chapterId);
  assert.throws(()=>s.deleteChapter(b.id,second.chapterId,args(s,second.chapterId)),e=>e.status===409);
  }finally{s.close();}
 });
