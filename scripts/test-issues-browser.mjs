@@ -5,6 +5,7 @@ import {chromium} from 'playwright';
 import {Store} from '../src/store.mjs';
 import {createApp} from '../src/server.mjs';
 import {syncNotificationEmail} from '../src/notifications.mjs';
+import {updateEditors} from '../src/chapter-editors.mjs';
 const store=new Store(':memory:');
 const alice=store.addUser('issues-alice','Alice','test-alice-password'),bob=store.addUser('issues-bob','Bob','test-bob-password');
 syncNotificationEmail(store,alice.id,'alice@example.test',true);
@@ -12,6 +13,13 @@ const story=store.createStory(alice.id,{title:'Browser story',chapterTitle:'Firs
 const fork=store.fork(bob.id,story.chapterId,{title:'Other continuation',body:'Second body'});
 const hidden=store.createStory(alice.id,{title:'Hidden story',chapterTitle:'Hidden chapter',body:'Private home listing'});
 store.setStoryVisibility(alice.id,hidden.storyId,{hiddenFromHome:true,expectedRevision:1});
+const extra=store.createStory(alice.id,{title:'Older story',chapterTitle:'Older first',body:'body'});
+const extraSecond=store.append(alice.id,extra.branchId,{title:'Older second',body:'body',expectedHeadId:extra.chapterId});
+const extraThird=store.append(alice.id,extra.branchId,{title:'Older third',body:'body',expectedHeadId:extraSecond.chapterId});
+for(const [id,day] of [[extra.chapterId,2],[extraSecond.chapterId,3],[extraThird.chapterId,4],[fork.chapterId,5],[story.chapterId,6],[hidden.chapterId,7]])store.db.prepare('UPDATE chapters SET updated_at=? WHERE id=?').run(`2026-01-0${day}T00:00:00Z`,id);
+const longName='非常に長い表示名'.repeat(6)+'<&>',longEditor=store.addUser('issues-long-editor',longName,'test-long-password');
+updateEditors(store,alice.id,story.chapterId,{userId:bob.id,grant:true,expectedEditorRevision:1});
+updateEditors(store,alice.id,story.chapterId,{userId:longEditor.id,grant:true,expectedEditorRevision:2});
 const server=createApp({store,auth:{mode:'local'},basePath:'/novel',secureCookies:false});
 server.listen(0,'127.0.0.1');await once(server,'listening');
 const home=`http://127.0.0.1:${server.address().port}/novel/`;
@@ -23,14 +31,31 @@ async function login(name){await page.goto(home);await page.locator('#username')
 async function go(hash,selector){await page.goto(home+hash);await page.locator(selector).waitFor();}
 try {
  await login('alice');
- assert.equal(await page.locator('.activity-list li').count(),2);
+ assert.equal(await page.locator('.activity-list li').count(),3);
+ assert.match(await page.locator('.recent-updates .hint').textContent(),/最新3話/);
+ assert.deepEqual(await page.locator('.activity-list a').evaluateAll(es=>es.map(e=>e.getAttribute('href'))),[story.chapterId,fork.chapterId,extraThird.chapterId].map(id=>'#chapter/'+id));
+ assert.equal(await page.locator('.activity-list a[href="#chapter/'+story.chapterId+'"]').count(),1);
  assert.match(await page.locator('.activity-list').textContent(),/Bob/);
  assert.equal(await page.locator('.activity-list a[href="#chapter/'+fork.chapterId+'"]').count(),1);
  assert.equal(await page.locator('.activity-list').locator('a').filter({hasText:'Hidden chapter'}).count(),0);
  await page.locator('#search [name=view]').selectOption('all');
- await page.waitForFunction(()=>document.querySelectorAll('.activity-list li').length===3);
+ await page.waitForFunction(id=>document.querySelector('.activity-list a')?.getAttribute('href')==='#chapter/'+id,hidden.chapterId);
+ assert.equal(await page.locator('.activity-list li').count(),3);
+ assert.deepEqual(await page.locator('.activity-list a').evaluateAll(es=>es.map(e=>e.getAttribute('href'))),[hidden.chapterId,story.chapterId,fork.chapterId].map(id=>'#chapter/'+id));
  assert.equal(await page.locator('.activity-list').locator('a').filter({hasText:'Hidden chapter'}).count(),1);
  await checkLayouts('activity');
+ await go('#story/'+story.storyId+'?branch='+fork.branchId,'.toc-list');
+ const contributors=page.locator('.toc-item[data-chapter="'+story.chapterId+'"] > .toc-row .toc-contributors');
+ assert.deepEqual(await contributors.locator('.toc-author,.toc-editor').allTextContents(),['Alice','Bob',longName]);
+ assert.doesNotMatch(await contributors.textContent(),/作者：|編集者：/);
+ assert.equal(await contributors.locator('.toc-editor').count(),2);
+ const authorOnly=page.locator('.toc-item[data-chapter="'+fork.chapterId+'"] > .toc-row .toc-contributors');
+ assert.deepEqual(await authorOnly.locator('.toc-author,.toc-editor').allTextContents(),['Bob']);
+ assert.equal(await authorOnly.locator('.toc-editor').count(),0);
+ const authorBox=await contributors.locator('.toc-author').boundingBox(),editorBox=await contributors.locator('.toc-editor').first().boundingBox();assert.equal(authorBox.y,editorBox.y);assert.ok(editorBox.x>authorBox.x);
+ assert.ok(await contributors.locator('.toc-editor').last().evaluate(el=>el.getBoundingClientRect().height>parseFloat(getComputedStyle(el).lineHeight)*1.5),'long editor name wraps at 390px');
+ assert.equal(await contributors.locator('script').count(),0);assert.equal(store.chapter(story.chapterId).author_id,alice.id);
+ await checkLayouts('toc-contributors');
  await page.getByRole('link',{name:'通知設定',exact:true}).click();await page.locator('#notification-form').waitFor();
  assert.match(await page.locator('.account-settings').textContent(),/alice@example.test/);await checkLayouts('notifications');
  await page.locator('[name=enabled]').check();await page.locator('#notification-form button').click();
@@ -58,5 +83,5 @@ try {
  store.assignStoryManager(story.storyId,bob.id,false);await page.reload();await page.locator('.branch-cards').waitFor();
  assert.equal(await page.locator('[data-rename]').count(),0);assert.equal(await page.locator('[data-main]').count(),0);
  assert.deepEqual(errors,[]);
- console.log('PASS: mobile activity, hidden/all views, persisted notifications, branch rename/main switch, preserved route, unauthorized UI');
+ console.log('PASS: latest 3 activity order/hidden/shared chapters; TOC author plus multiple/no/long editor names, mobile wrapping; notifications, branch controls and permissions');
 } finally {await browser.close();await new Promise(r=>server.close(r));store.close();}
